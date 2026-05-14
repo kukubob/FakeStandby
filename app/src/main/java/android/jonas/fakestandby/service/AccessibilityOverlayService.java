@@ -13,6 +13,7 @@ import android.graphics.PixelFormat;
 import android.jonas.fakestandby.settings.NoCloseOptionSelectedNotification;
 import android.os.Build;
 import android.os.Handler;
+import android.os.PowerManager;
 import android.preference.PreferenceManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -42,10 +43,13 @@ public class AccessibilityOverlayService extends AccessibilityService {
     // Static variables for screen dimensions
     private DisplayMetrics dm;
 
+    // FLAG_KEEP_SCREEN_ON is required on HarmonyOS/EMUI — the system otherwise sleeps
+    // the display on its normal screen-timeout even while this accessibility overlay
+    // is shown, forcing users to enable the developer "stay awake while charging" toggle.
     private final int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS |
             WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION | WindowManager.LayoutParams.FLAG_FULLSCREEN |
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN |
-            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
 
     // Some objects that make the rendering possible
     static WindowManager windowManager;
@@ -53,6 +57,11 @@ public class AccessibilityOverlayService extends AccessibilityService {
 
     // Self implemented view that renders mainly black but can also get transparent.
     OverlayView view;
+
+    // Held while the overlay is shown. FLAG_KEEP_SCREEN_ON alone is ignored by some
+    // OEM power managers (e.g. Huawei PowerGenie on EMUI/HarmonyOS) for overlay
+    // windows added by a service, so we back it up with an explicit screen wake lock.
+    private PowerManager.WakeLock screenWakeLock;
 
     // The Service holds an instance of that class to manage a notification that can be dropped to start the overlay
     OverlayNotification notification;
@@ -106,6 +115,12 @@ public class AccessibilityOverlayService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+
+        PowerManager powerManager = (PowerManager) getSystemService(POWER_SERVICE);
+        screenWakeLock = powerManager.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                "fakestandby:overlay");
+        screenWakeLock.setReferenceCounted(false);
 
         // Initialize everything to be ready to display the overlay.
         init();
@@ -339,6 +354,8 @@ public class AccessibilityOverlayService extends AccessibilityService {
             // Set the state
             state = Constants.Overlay.State.ADDED;
             Log.i(getClass().getName(), "Successfully added view");
+
+            acquireScreenWakeLock();
         } else {
             Log.e(getClass().getName(), "Overlay is not in required state. Cancel adding view. Overlay is in state " + Constants.Overlay.getStateName(state));
         }
@@ -357,6 +374,31 @@ public class AccessibilityOverlayService extends AccessibilityService {
             Log.i(getClass().getName(), "Successfully removed view");
         } catch (IllegalArgumentException e) {
             Log.e(getClass().getName(), "Failed to remove view");
+        } finally {
+            releaseScreenWakeLock();
+        }
+    }
+
+    private void acquireScreenWakeLock() {
+        if (screenWakeLock == null || !getUseWakeLockPref()) return;
+        if (!screenWakeLock.isHeld()) {
+            try {
+                screenWakeLock.acquire();
+                Log.i(getClass().getName(), "Acquired screen wake lock");
+            } catch (SecurityException e) {
+                Log.e(getClass().getName(), "WAKE_LOCK permission missing; cannot keep screen on", e);
+            }
+        }
+    }
+
+    private void releaseScreenWakeLock() {
+        if (screenWakeLock != null && screenWakeLock.isHeld()) {
+            try {
+                screenWakeLock.release();
+                Log.i(getClass().getName(), "Released screen wake lock");
+            } catch (RuntimeException e) {
+                Log.e(getClass().getName(), "Failed to release screen wake lock", e);
+            }
         }
     }
 
@@ -534,8 +576,12 @@ public class AccessibilityOverlayService extends AccessibilityService {
     }
 
     public void unregisterBroadcastReceiver() {
-        unregisterReceiver(this.phoneLockReceiver);
-        unregisterReceiver(this.phoneLockReceiver);
+        if (this.phoneLockReceiver == null) return;
+        try {
+            unregisterReceiver(this.phoneLockReceiver);
+        } catch (IllegalArgumentException ignored) {
+            // already unregistered
+        }
     }
 
     private void writeServiceRunningPref(boolean value) {
